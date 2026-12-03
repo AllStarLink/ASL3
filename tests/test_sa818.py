@@ -15,7 +15,7 @@ DEFAULT_PORTS = runpy.run_path(str(SCRIPT))['SA818'].PORTS
 
 
 class TestSA818(unittest.TestCase):
-    def run_command(self, replies, command=None, entry="sa818"):
+    def run_command(self, replies, command=None, entry="sa818", write_failures=None):
         instances = []
 
         class FakeSerial:
@@ -28,6 +28,8 @@ class TestSA818(unittest.TestCase):
 
             def write(self, data):
                 self.writes.append(data)
+                if data in (write_failures or {}).get(self.port, ()):
+                    raise serial.SerialException("injected write failure")
 
             def readline(self):
                 return next(self.replies, b'')
@@ -85,6 +87,57 @@ class TestSA818(unittest.TestCase):
         status, _, ports = self.run_command({}, ['--port', '/dev/test', 'version'])
         self.assertEqual(status, 1)
         self.assertEqual([port.port for port in ports], ['/dev/test'])
+
+    def test_handshake_write_exception_tries_next_default_port(self):
+        status, _, ports = self.run_command({DEFAULT_PORTS[1]: [
+            b'+DMOCONNECT:0\r\n', b'+VERSION:SA818S_V1.2\r\n']},
+            write_failures={DEFAULT_PORTS[0]: [b'AT+DMOCONNECT\r\n']})
+        self.assertEqual(status, 0)
+        self.assertEqual([p.port for p in ports], list(DEFAULT_PORTS))
+        self.assertTrue(all(p.closed for p in ports))
+        self.assertEqual(ports[0].writes, [b'AT+DMOCONNECT\r\n'])
+        self.assertEqual(ports[1].writes, [b'AT+DMOCONNECT\r\n', b'AT+VERSION\r\n'])
+
+    def test_explicit_port_handshake_write_exception_closes_port(self):
+        status, _, ports = self.run_command({}, ['--port', '/dev/test', 'version'],
+            write_failures={'/dev/test': [b'AT+DMOCONNECT\r\n']})
+        self.assertEqual(status, 1)
+        self.assertEqual([p.port for p in ports], ['/dev/test'])
+        self.assertTrue(ports[0].closed)
+        self.assertEqual(ports[0].writes, [b'AT+DMOCONNECT\r\n'])
+
+    def test_all_handshake_write_exceptions_close_ports(self):
+        status, _, ports = self.run_command({}, write_failures={
+            p: [b'AT+DMOCONNECT\r\n'] for p in DEFAULT_PORTS})
+        self.assertEqual(status, 1)
+        self.assertEqual([p.port for p in ports], list(DEFAULT_PORTS))
+        self.assertTrue(all(p.closed for p in ports))
+        self.assertTrue(all(p.writes == [b'AT+DMOCONNECT\r\n'] for p in ports))
+
+    def test_programming_write_exception_stops_and_closes_port(self):
+        group = b'AT+DMOSETGROUP=1,146.5200,146.5200,0013,4,0000\r\n'
+        status, _, ports = self.run_command({DEFAULT_PORTS[0]: [b'+DMOCONNECT:0\r\n']},
+            ['radio', '--frequency', '146.5200', '--ctcss', '103.5,None', '--tail', 'close'],
+            write_failures={DEFAULT_PORTS[0]: [group]})
+        self.assertEqual(status, 1)
+        self.assertEqual(len(ports), 1)
+        self.assertEqual(ports[0].writes, [b'AT+DMOCONNECT\r\n', group])
+        self.assertTrue(ports[0].closed)
+
+    def test_advanced_write_exception_prevents_vox_enable(self):
+        commands = [b'AT+DMOSETVOX=0\r\n', b'AT+DMOSETMIC=6,0,3\r\n',
+                    b'AT+DMOAUTOPOWCONTR=1\r\n']
+        replies = [b'+DMOSETVOX:0\r\n', b'+DMOSETMIC:0\r\n', b'+DMOAUTOPOWCONTR:0\r\n']
+        for step, command in enumerate(commands):
+            with self.subTest(command=command):
+                status, _, ports = self.run_command(self.advanced_replies(*replies[:step]),
+                    self.advanced_command(vox='4'),
+                    write_failures={DEFAULT_PORTS[0]: [command]})
+                self.assertEqual(status, 1)
+                self.assertEqual(len(ports), 1)
+                self.assertEqual(ports[0].writes[3:], commands[:step + 1])
+                self.assertNotIn(b'AT+DMOSETVOX=4\r\n', ports[0].writes)
+                self.assertTrue(ports[0].closed)
 
     def test_group_rejection_stops_before_tail(self):
         status, logs, ports = self.run_command({DEFAULT_PORTS[0]: [

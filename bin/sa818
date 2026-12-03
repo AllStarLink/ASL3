@@ -230,8 +230,10 @@ class SA818:
           self.serial.close()
           self.serial = None
 
-      except serial.SerialException as err:
+      except (serial.SerialException, SystemError) as err:
         logger.debug("Port %s not available: %s", _port, err)
+        if self.serial is not None:
+          self.serial.close()
         self.serial = None
 
     if not isinstance(self.serial, serial.Serial):
