@@ -1,3 +1,11 @@
+asl3 (3.20.0-1) stable; urgency=medium
+
+  * asl-node-lookup: report AAAA address (#211)
+  * sa818: some SA818 variants do not support AT+VERSION (#216)
+  * asl-node-auth-check: treat nodeping POKE timeout as unreachable (#217)
+
+ -- Allan Nathanson <wa3wco@arrl.net>  Thu, 17 Dec 2026 14:31:16 -0500
+
 asl3 (3.19.0-1) stable; urgency=medium
 
   * Better support for ASL Web UI 
