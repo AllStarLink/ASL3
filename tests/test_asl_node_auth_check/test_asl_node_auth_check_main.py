@@ -934,7 +934,9 @@ class TestCheckNodeFormedness:
             with patch('asl_node_auth_check.print_error') as mock_error:
                 n_errors, _ = _module.check_node_formedness("12345", host)
                 assert n_errors == 1, host
-                assert "provision.allstarlink.org" in mock_error.call_args[0][0]
+                mock_error.assert_called_once_with(
+                    f"Registration has a reghost of '{host}' which is not "
+                    "'register.allstarlink.org' or 'provision.allstarlink.org'")
 
     def test_reghost_wrong_domain(self):
         """Wrong domain returns error."""
