@@ -100,8 +100,9 @@ class TestMain:
              patch("asl_node_auth_check.check_remote_ip_perception"), \
              patch("asl_node_auth_check.check_node_formedness", return_value=(0,0)), \
              patch("asl_node_auth_check.is_register_allstarlink_up", return_value=True), \
-             patch("asl_node_auth_check.check_http_registration", return_value=True), \
+             patch("asl_node_auth_check.check_http_registration", return_value=(True, 0, 0)), \
              patch("asl_node_auth_check.check_node_status", return_value=(0,0)), \
+             patch("asl_node_auth_check.check_node_addresses", return_value=(0,0)), \
              patch("asl_node_auth_check.check_node_reachability", return_value=(0,0)):
             _, ex = run()
             assert ex == '0'
@@ -124,6 +125,28 @@ class TestMain:
             mock_info.assert_any_call("Stopping node checks due to registration failure")
             mock_info.assert_any_call("as further information will be unreliable")
 
+    @pytest.mark.parametrize("reghost, checked", [
+        ("provision.allstarlink.org", "provision.allstarlink.org"),
+        ("register.allstarlink.org", "register.allstarlink.org"),
+        ("evil.example.com", "register.allstarlink.org"),
+    ])
+    def test_main_regserver_check_uses_node_reghost(self, asterisk_user_patch, reghost, checked):
+        """The node's own reghost is checked and named; a malformed one falls back to register."""
+        with patch("asl_node_auth_check.get_rpt_nodes", return_value=['12345']), \
+             patch("asl_node_auth_check.get_registrations", return_value=[('12345', 'pw', reghost, 'HTTP')]), \
+             patch("asl_node_auth_check.compare_node_lists", return_value=(True, [], [])), \
+             patch("asl_node_auth_check.check_remote_ip_perception"), \
+             patch("asl_node_auth_check.check_node_formedness", return_value=(0,0)), \
+             patch("asl_node_auth_check.is_register_allstarlink_up", return_value=True) as mock_up, \
+             patch("asl_node_auth_check.check_http_registration", return_value=(True, 0, 0)), \
+             patch("asl_node_auth_check.check_node_status", return_value=(0,0)), \
+             patch("asl_node_auth_check.check_node_addresses", return_value=(0,0)), \
+             patch("asl_node_auth_check.check_node_reachability", return_value=(0,0)), \
+             patch("asl_node_auth_check.print_ok") as mock_ok:
+            run()
+            mock_up.assert_called_once_with(checked)
+            mock_ok.assert_any_call(f"{checked} is reachable (via HTTP)")
+
     def test_main_node_checks_status_and_reachability_accumulates_errors_and_warnings(self, asterisk_user_patch):
         """Main executes path where node status and reachability return nonzero errors/warnings."""
         with patch("asl_node_auth_check.get_rpt_nodes", return_value=['12345']), \
@@ -132,8 +155,9 @@ class TestMain:
              patch("asl_node_auth_check.check_remote_ip_perception"), \
              patch("asl_node_auth_check.check_node_formedness", return_value=(0,0)), \
              patch("asl_node_auth_check.is_register_allstarlink_up", return_value=True), \
-             patch("asl_node_auth_check.check_http_registration", return_value=True), \
+             patch("asl_node_auth_check.check_http_registration", return_value=(True, 0, 0)), \
              patch("asl_node_auth_check.check_node_status", return_value=(2,3)), \
+             patch("asl_node_auth_check.check_node_addresses", return_value=(0,0)), \
              patch("asl_node_auth_check.check_node_reachability", return_value=(4,5)), \
              patch("asl_node_auth_check.print_ok"), \
              patch("asl_node_auth_check.print_error") as mock_error, \
@@ -517,24 +541,24 @@ class TestCheckHttpRegistration:
 
     def test_valid_http_registration(self):
         """Valid registered HTTP returns True."""
-        with patch('asl_node_auth_check.find_http_registration', return_value=("register.allstarlink.org", "192.168.1.1:4569", "Registered")), \
+        with patch('asl_node_auth_check.find_http_registrations', return_value=[("register.allstarlink.org", "192.168.1.1:4569", "Registered")]), \
              patch('asl_node_auth_check.reverse_dns', return_value="example.com"), \
              patch('asl_node_auth_check.print_ok'):
-            result = _module.check_http_registration("12345")
+            result, _, _ = _module.check_http_registration("12345")
             assert result is True
 
     def test_http_no_registration_attempt(self):
         """No registration attempt returns False."""
-        with patch('asl_node_auth_check.find_http_registration', return_value=(None, None, None)), \
+        with patch('asl_node_auth_check.find_http_registrations', return_value=[]), \
              patch('asl_node_auth_check.print_error'):
-            result = _module.check_http_registration("12345")
+            result, _, _ = _module.check_http_registration("12345")
             assert result is False
 
     def test_http_registration_not_registered(self):
         """Non-registered state returns False."""
-        with patch('asl_node_auth_check.find_http_registration', return_value=("register.allstarlink.org", "192.168.1.1:4569", "Request Sent")), \
+        with patch('asl_node_auth_check.find_http_registrations', return_value=[("register.allstarlink.org", "192.168.1.1:4569", "Request Sent")]), \
              patch('asl_node_auth_check.print_error'):
-            result = _module.check_http_registration("12345")
+            result, _, _ = _module.check_http_registration("12345")
             assert result is False
 
 
@@ -895,6 +919,22 @@ class TestCheckNodeFormedness:
             assert n_errors == 1
             assert n_warnings == 0
             mock_error.assert_called()
+
+    def test_valid_provision_reghost(self):
+        """provision.allstarlink.org is an accepted reghost."""
+        with patch('asl_node_auth_check.print_error') as mock_error:
+            n_errors, n_warnings = _module.check_node_formedness("12345", "provision.allstarlink.org")
+            assert (n_errors, n_warnings) == (0, 0)
+            mock_error.assert_not_called()
+
+    def test_reghost_lookalike_rejected(self):
+        """Hosts that only contain an accepted name are rejected."""
+        for host in ("provision.allstarlink.org.example.com", "xprovision.allstarlink.org",
+                     "provisionXallstarlink.org", "other.allstarlink.org"):
+            with patch('asl_node_auth_check.print_error') as mock_error:
+                n_errors, _ = _module.check_node_formedness("12345", host)
+                assert n_errors == 1, host
+                assert "provision.allstarlink.org" in mock_error.call_args[0][0]
 
     def test_reghost_wrong_domain(self):
         """Wrong domain returns error."""
@@ -1566,6 +1606,14 @@ class TestIsRegisterAllstarlinkUp:
         with patch("requests.get", return_value=mock_response) as mock_get:
             _module.is_register_allstarlink_up()
             mock_get.assert_called_once_with("https://register.allstarlink.org", timeout=5)
+
+    def test_host_argument_sets_url(self):
+        """The host argument picks the server checked."""
+        mock_response = unittest.mock.MagicMock()
+        mock_response.status_code = 200
+        with patch("requests.get", return_value=mock_response) as mock_get:
+            assert _module.is_register_allstarlink_up("provision.allstarlink.org") is True
+            mock_get.assert_called_once_with("https://provision.allstarlink.org", timeout=5)
 
     def test_correct_url_used(self):
         """Correct URL is used for the request."""

@@ -54,15 +54,17 @@ This document summarizes the comprehensive test suite created for the `asl-node-
 - **Coverage**: HTTP-specific registration checking
 - **Functions Tested**:
   - `find_http_registration()` - Parse HTTP registry output
-  - `check_http_registration()` - HTTP registration status validation
+  - `find_http_registrations()` - Every row for a node (app_rpt 3.11 register_dual_stack)
+  - `check_http_registration()` - HTTP registration status validation, per address family
+  - `host_part()`, `registrar_message()` - IPv6 "[addr]:port" hosts; registrars without reverse DNS
   - Error handling and reporting
 
 ### 6. **test_asl_node_auth_check_reachability.py** (New - Node Reachability)
-- **Coverage**: Inbound connectivity testing via nodeping service
+- **Coverage**: Inbound connectivity testing via the nodeprobe service (IPv4 and IPv6)
 - **Functions Tested**:
-  - `get_node_ping()` - Fetch ping test results from nodeping API
-  - `check_node_reachability()` - Analyze ping results and report status
-  - States: ok, unreachable, unregistered, unknown
+  - `get_node_probe()` - Fetch a check from the nodeprobe API; HTTP 429/503/400 and network errors
+  - `check_node_reachability()` - Report each address family and its failure reason
+  - States: ok, unreachable, no_address, not_tested, not_registered, nodeping_unavailable, unknown
 
 ### 7. **test_asl_node_auth_check_utils.py** (New - Utility Functions)
 - **Coverage**: Helper and utility functions
@@ -78,6 +80,14 @@ This document summarizes the comprehensive test suite created for the `asl-node-
   - `get_remote_ip_http()` - HTTP-based IP detection
   - `udp_ping()` - UDP-based IP detection
   - `check_remote_ip_perception()` - Consensus checking across multiple endpoints
+
+### 9. **test_asl_node_auth_check_dns.py** (New - Node DNS Registration)
+- **Coverage**: The node's addresses as AllStarLink DNS publishes them, compared with this server's public addresses
+- **Functions Tested**:
+  - `dig()` - Answers, no answer, lookup failure, dig missing or hanging
+  - `get_node_dns()` - SRV then A and AAAA on its target; priority/weight; CNAME lines
+  - `check_node_addresses()` - IPv4 and IPv6 match, mismatch, missing records, lookup failures
+  - `check_remote_ip_perception()` - The public IPv4 (IAX first, then HTTP) and IPv6 it returns
 
 ## Test Statistics
 
