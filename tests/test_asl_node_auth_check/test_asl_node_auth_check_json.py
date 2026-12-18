@@ -57,25 +57,45 @@ def run(argv, user="asterisk"):
     return buf.getvalue(), None
 
 
+def probe_family(status="reachable", address="203.0.113.5", rtt_ms=42.0, reason=None):
+    return {"status": status, "address": address, "addresses_found": 1 if address else 0,
+            "rtt_ms": rtt_ms, "attempts": 1, "reason": reason}
+
+
+def probe_result(ipv4=None, ipv6=None):
+    """ a completed nodeprobe check; IPv6 defaults to no address """
+    return {"schema": 1, "node": 12345, "checked_at": "2026-12-18T00:00:00Z", "cached": False,
+            "result": "reachable",
+            "dns": {"status": "found", "srv_target": "12345.nodes.allstarlink.org", "port": 4569},
+            "ipv4": ipv4 or probe_family(),
+            "ipv6": ipv6 or probe_family("no_address", None, None),
+            "probe": {"version": "1.0.0", "attempts_max": 3, "attempt_timeout_ms": 1000}}
+
+
 def healthy_node(stack, registrations=(HTTP_REG,)):
     """ patch every outside dependency for a run with no problems """
     nodes = [r[0] for r in registrations]
     for name, value in [
         ("get_rpt_nodes", nodes),
         ("get_registrations", list(registrations)),
-        ("get_remote_ip_http", "203.0.113.5"),
-        ("udp_ping", "203.0.113.5"),
+        ("get_node_dns", {"status": "found", "target": "12345.nodes.allstarlink.org",
+                          "port": 4569, "ipv4": ["203.0.113.5"], "ipv6": []}),
         ("is_register_allstarlink_up", True),
-        ("find_http_registration", ("198.51.100.1:443", "203.0.113.5:4569", "Registered")),
+        ("find_http_registrations", [("198.51.100.1:443", "203.0.113.5:4569", "Registered")]),
         ("find_iax_registration", ("198.51.100.1:4569", "203.0.113.5:4569", "Registered")),
         ("reverse_dns", "register.allstarlink.org"),
         ("get_iax_bindport", 4569),
         ("get_node_stats", {"node": {"server": {"udpport": 4569},
                                      "iptime": "2026-03-18 18:16:29"}}),
         ("get_node_regtime", [{"regseconds": int(time.time())}]),
-        ("get_node_ping", {"ipv4": {"status": "ok", "rc": 0, "pingms": 42}}),
+        ("get_node_probe", (probe_result(), None, None)),
     ]:
         stack.enter_context(patch.object(_mod, name, return_value=value))
+    # an IPv4-only server: the IPv6 conntest probes get no answer
+    stack.enter_context(patch.object(_mod, "get_remote_ip_http",
+        side_effect=lambda url: None if "-v6." in url else "203.0.113.5"))
+    stack.enter_context(patch.object(_mod, "udp_ping",
+        side_effect=lambda url, family=4: None if family == 6 else "203.0.113.5"))
 
 
 def findings(doc, section_id=None):
@@ -122,14 +142,25 @@ class TestJsonHealthy:
         assert by_id["config.nodes"]["data"] == {"nodes": ["12345"]}
         assert by_id["public_ip.http_consensus"]["data"] == {"ips": ["203.0.113.5"]}
         assert by_id["node.registration_type"]["data"] == {"type": "HTTP"}
-        assert by_id["node.registration_state"]["data"] == {"type": "HTTP", "state": "Registered"}
-        assert by_id["node.perceived_address"]["data"] == {"address": "203.0.113.5:4569"}
+        assert by_id["node.registration_state"]["data"] == {"type": "HTTP", "state": "Registered", "family": 4}
+        assert by_id["node.perceived_address"]["data"] == {"address": "203.0.113.5:4569", "family": 4}
         assert by_id["node.registrar"]["data"] == {"name": "register.allstarlink.org",
-                                                   "ip": "198.51.100.1"}
+                                                   "ip": "198.51.100.1", "family": 4}
         assert by_id["node.udp_port"]["data"] == {"registered_port": 4569, "bindport": 4569}
         assert by_id["node.registered_recently"]["level"] == "ok"
         assert by_id["node.ip_last_changed"]["data"] == {"changed_at": "2026-03-18T18:16:29Z"}
-        assert by_id["node.inbound_reachability"]["data"] == {"status": "ok", "rtt_ms": 42}
+        assert by_id["node.dns_registration"]["data"] == {
+            "target": "12345.nodes.allstarlink.org", "port": 4569}
+        assert by_id["node.dns_ipv4"]["level"] == "ok"
+        assert by_id["node.dns_ipv4"]["data"] == {"published": ["203.0.113.5"], "public_ip": "203.0.113.5"}
+        assert by_id["node.dns_ipv6"]["level"] == "info"
+        assert by_id["public_ip.ipv6_consensus"]["level"] == "info"
+        assert by_id["node.regserver_reachable"]["data"] == {"host": "register.allstarlink.org"}
+        assert by_id["node.inbound_reachability"]["data"] == {
+            "status": "ok", "address": "203.0.113.5", "port": 4569, "rtt_ms": 42.0,
+            "reason": None, "retry_after": None}
+        assert by_id["node.inbound_reachability_ipv6"]["level"] == "info"
+        assert by_id["node.inbound_reachability_ipv6"]["data"]["status"] == "no_address"
         for f in findings(doc):
             assert f["level"] in ("ok", "info", "warning", "error")
             assert isinstance(f["message"], str) and f["message"]
@@ -157,8 +188,9 @@ class TestJsonProblems:
     def test_errors_exit_1(self):
         with ExitStack() as stack:
             healthy_node(stack)
-            stack.enter_context(patch.object(_mod, "get_node_ping",
-                return_value={"ipv4": {"status": "unreachable", "rc": 0}}))
+            stack.enter_context(patch.object(_mod, "get_node_probe", return_value=(
+                probe_result(ipv4=probe_family("unreachable", rtt_ms=None, reason="timeout")),
+                None, None)))
             out, status = run(["--json"])
         doc = json.loads(out)
         assert status == 1
@@ -168,7 +200,8 @@ class TestJsonProblems:
     def test_warnings_alone_exit_0(self):
         with ExitStack() as stack:
             healthy_node(stack)
-            stack.enter_context(patch.object(_mod, "get_node_ping", return_value=None))
+            stack.enter_context(patch.object(_mod, "get_node_probe",
+                return_value=(None, "no_response", None)))
             out, status = run(["--json"])
         doc = json.loads(out)
         assert status == 0
@@ -179,8 +212,7 @@ class TestJsonProblems:
     def test_registration_failure_stops_section(self):
         with ExitStack() as stack:
             healthy_node(stack)
-            stack.enter_context(patch.object(_mod, "find_http_registration",
-                return_value=(None, None, None)))
+            stack.enter_context(patch.object(_mod, "find_http_registrations", return_value=[]))
             out, status = run(["--json"])
         doc = json.loads(out)
         node = doc["sections"][-1]
@@ -190,7 +222,7 @@ class TestJsonProblems:
         assert ids[-1] == "node.checks_stopped"
         state = [f for f in node["findings"] if f["id"] == "node.registration_state"][0]
         assert state["level"] == "error"
-        assert state["data"] == {"type": "HTTP", "state": None}
+        assert state["data"] == {"type": "HTTP", "state": None, "family": None}
 
 
 class TestAborted:
