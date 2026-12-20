@@ -1,20 +1,25 @@
-% asl-telmetry(1) ASL3 @@HEAD-DEVELOP@@
+% asl-telemetry(1) ASL3 @@HEAD-DEVELOP@@
 % Jason McCormick
 % June 2024
 
 # NAME
-Send anonymous/anonymized AllStarLink usage data
-to the AlLStarLink project.
+asl-telemetry - Send anonymous AllStarLink usage data to the AllStarLink project
 
 # SYNOPSIS
-usage: `asl-telmetry [-h] [\-f CONFIG] [-u URL]`
+usage: `asl-telemetry [-h] [-d] [-c CONFIG] [-u URL]`
 
-optional arguments:
-  -h, show help
+# OPTIONS
+**-h**
+: Show usage and exit.
 
-  -f, use alternate config files; default /etc/asl-telemetry
-    
-  -u, use different URL (for development only)
+**-d**
+: Display the data that would be sent, and exit without sending it.
+
+**-c** *CONFIG*
+: Use an alternate config file; default /etc/asl-telemetry
+
+**-u** *URL*
+: Send to a different URL (for development only)
 
 # DESCRIPTION
 The following data is anonymously collected from the `asl-telemetry`
@@ -30,7 +35,15 @@ to register with allstarlink.org. Private nodes and such are ignored.
 * Asterisk uptime and reload time
 * OS Platform information
 * Architecture type
-* List of installed packages related to ASL3 (allmon3, asl3\*)
+* List of installed packages related to ASL3 (allmon3\*, asl\*)
+
+`asl-telemetry` must run as root. It is normally run once a day by
+asl-telemetry.timer. Use `asl-telemetry -d` to see exactly what would
+be sent.
+
+# FILES
+/etc/asl-telemetry
+: Holds the server's random unique ID (ASL\_UUID=)
 
 # BUGS
 Report bugs to https://github.com/AllStarLink/ASL3/issues
