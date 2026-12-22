@@ -593,6 +593,12 @@ def main():
     else:
       logger.error('filters need at least one argument')
       raise SystemExit('Argument error') from None
+    # AT+SETFILTER always sets all three filters and the current state
+    # cannot be read back, so unspecified filters use the documented
+    # default (disable).
+    for key in ('emphasis', 'highpass', 'lowpass'):
+      if getattr(opts, key) is None:
+        setattr(opts, key, enabledisable('disable'))
     radio.set_filter(opts.emphasis, opts.highpass, opts.lowpass)
   elif opts.func == 'volume':
     radio.set_volume(opts.level)
