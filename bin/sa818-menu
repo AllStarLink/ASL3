@@ -104,9 +104,9 @@ do_settings_load() {
     CURRENT_DCS_RX=${CURRENT_DCS_RX:-"None"}
     CURRENT_DCS_TX=${CURRENT_DCS_TX:-"None"}
     CURRENT_TAIL_TONE=${CURRENT_TAIL_TONE:-"Closed"}
-    CURRENT_EMPHASIS=${CURRENT_EMPHASIS:-"Disabled"}
-    CURRENT_FILTER_HIGH_PASS=${CURRENT_FILTER_HIGH_PASS:-"Disabled"}
-    CURRENT_FILTER_LOW_PASS=${CURRENT_FILTER_LOW_PASS:-"Disabled"}
+    CURRENT_EMPHASIS=${CURRENT_EMPHASIS:-"Enabled"}
+    CURRENT_FILTER_HIGH_PASS=${CURRENT_FILTER_HIGH_PASS:-"Enabled"}
+    CURRENT_FILTER_LOW_PASS=${CURRENT_FILTER_LOW_PASS:-"Enabled"}
     CURRENT_PORT=${CURRENT_PORT:-""}
     CURRENT_SPEED=${CURRENT_SPEED:-""}
 
@@ -1103,7 +1103,7 @@ do_main_menu() {
 	    "6" "Volume (1-8)                    : $CURRENT_VOLUME"			\
 	    "7" "Sub-audible tone                : $CURRENT_TONE"			\
 	    "${menuarr[@]}"								\
-	    "E" "Pre-Emphasis/De-emphasis        : $CURRENT_EMPHASIS"			\
+	    "E" "Flat (Off) / Normal (On)        : $CURRENT_EMPHASIS"			\
 	    "H" "High pass Filter                : $CURRENT_FILTER_HIGH_PASS"		\
 	    "L" "Low pass Filter                 : $CURRENT_FILTER_LOW_PASS"		\
 	    ""  ""									\
