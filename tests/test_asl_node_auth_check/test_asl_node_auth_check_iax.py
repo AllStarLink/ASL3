@@ -137,6 +137,23 @@ register.allst      N       12345           44.15.4.13:4569    105      Request 
             error_call = mock_err.call_args_list[0]
             self.assertIn("Request sent", error_call[0][0])
 
+    def test_check_iax_registration_ipv6_registrar(self):
+        """An IPv6 registrar host "[addr]:port" is parsed, not cut at the first colon."""
+        _saved = _mod._report
+        _mod._report = _mod.Report()
+        try:
+            with patch.object(_mod, 'find_iax_registration',
+                              return_value=("[2001:db8::1]:4569", "[2001:db8::13]:4569", "Registered")), \
+                 patch.object(_mod, 'reverse_dns', return_value=None) as mock_rdns, \
+                 patch.object(_mod, 'print_element_msg'):
+                self.assertTrue(_mod.check_iax_registration("12345"))
+            mock_rdns.assert_called_once_with("2001:db8::1")
+            by_id = {f["id"]: f for f in _mod._report.sections[0]["findings"]}
+            self.assertEqual(by_id["node.registration_state"]["message"], "IAX registration state over IPv6 is Registered")
+            self.assertEqual(by_id["node.registrar"]["data"], {"name": None, "ip": "2001:db8::1", "family": 6})
+        finally:
+            _mod._report = _saved
+
     def test_check_iax_registration_prints_ok_messages(self):
         """Successful registration prints OK messages."""
         iax_output = """

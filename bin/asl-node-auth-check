@@ -20,7 +20,7 @@ from requests.packages.urllib3.poolmanager import PoolManager
 from requests.adapters import HTTPAdapter
 
 _registration_re = re.compile(r'^(\d+):([^@]+)@([a-zA-Z0-9\.]+)$')
-_reghost_re = re.compile(r'^register\.allstarlink\.org$')
+_reghost_re = re.compile(r'^(?:register|provision)\.allstarlink\.org$')
 
 TOOL_VERSION = "@@HEAD-DEVELOP@@"
 JSON_SCHEMA = 1
@@ -168,6 +168,28 @@ def ip_version(ip):
     except ValueError:
         return None
 
+def host_part(hostport):
+    """
+    The host from "1.2.3.4:443", "[2001:db8::1]:443", "name:443" or a bare
+    address or name; None for an unterminated "[".
+    """
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        return hostport[1:end] if end > 0 else None
+    if hostport.count(":") == 1:
+        return hostport.split(":")[0]
+    return hostport
+
+def family_label(family):
+    """ " over IPv4" / " over IPv6" for messages; "" when unknown """
+    return f" over IPv{family}" if family else ""
+
+def registrar_message(name, ip, family=None):
+    over = family_label(family)
+    if name:
+        return f"Registered{over} to {name} - {ip}"
+    return f"Registered{over} to {ip} (no reverse DNS name)"
+
 def reverse_dns(ip):
     """
     Perform a reverse DNS lookup for IPv4 or IPv6.
@@ -185,12 +207,12 @@ def reverse_dns(ip):
     except socket.herror:
         return None
 
-def is_register_allstarlink_up(timeout=5):
+def is_register_allstarlink_up(host="register.allstarlink.org", timeout=5):
     """
-    Returns True if https://register.allstarlink.org responds with HTTP 200.
+    Returns True if https://{host} responds with HTTP 200.
     Returns False for any other status code or network error.
     """
-    url = "https://register.allstarlink.org"
+    url = f"https://{host}"
     try:
         response = requests.get(url, timeout=timeout)
         return response.status_code == 200
@@ -394,7 +416,7 @@ def check_node_formedness(node,reghost):
     m = _reghost_re.match(reghost)
     if m is None:
         report("node.well_formed", "error",
-               f"Registration has a reghost of '{reghost}' which is not 'register.allstarlink.org'",
+               f"Registration has a reghost of '{reghost}' which is not 'register.allstarlink.org' or 'provision.allstarlink.org'",
                data)
         n_errors += 1
 
@@ -453,36 +475,46 @@ def check_iax_registration(node):
     if host is None:
         report("node.registration_state", "error",
                f"There is no apparent IAX registration attempt for node {node}",
-               {"type": "IAX", "state": None})
+               {"type": "IAX", "state": None, "family": None})
         return False
+
+    host = host_part(host) or host
+    family = ip_version(host)
+    over = family_label(family)
 
     if not state == "Registered":
         report("node.registration_state", "error",
-               f"IAX registration state is {state}",
-               {"type": "IAX", "state": state})
+               f"IAX registration state{over} is {state}",
+               {"type": "IAX", "state": state, "family": family})
         return False
 
     report("node.registration_state", "ok",
-           f"IAX registration state is {state}",
-           {"type": "IAX", "state": state})
+           f"IAX registration state{over} is {state}",
+           {"type": "IAX", "state": state, "family": family})
     report("node.perceived_address", "ok",
-           f"Perceived IAX IP:PORT for this node is: {myip}",
-           {"address": myip})
+           f"Perceived IAX IP:PORT{over} for this node is: {myip}",
+           {"address": myip, "family": family})
 
-    host = host.split(":")[0]
     reghost_name = reverse_dns(host)
 
-    report("node.registrar", "ok",
-           f"Registered to {reghost_name} - {host}",
-           {"name": reghost_name, "ip": host})
+    report("node.registrar", "ok", registrar_message(reghost_name, host, family),
+           {"name": reghost_name, "ip": host, "family": family})
     return True
 
 def find_http_registration(node):
     """
+    The first of find_http_registrations(), or (None, None, None).
+    """
+    registrations = find_http_registrations(node)
+    return registrations[0] if registrations else (None, None, None)
+
+def find_http_registrations(node):
+    """
     Runs 'asterisk -rx "rpt show registrations"' and returns a list of tuples:
         (Host, Perceived, State)
-    for all rows matching the given username.
-    Returns an empty list if none match.
+    for all rows matching the given username: one, or with app_rpt's
+    register_dual_stack (3.11+) one per address family.
+    Returns an empty list if none match or the command fails.
     """
 
     cmd = "asterisk -rx 'rpt show registrations'"
@@ -493,11 +525,11 @@ def find_http_registration(node):
             stderr=subprocess.STDOUT
         )
     except subprocess.CalledProcessError:
-        return None, None, None
+        return []
 
     lines = output.strip().splitlines()
     if len(lines) < 3:
-        return None, None, None
+        return []
 
     results = []
 
@@ -520,39 +552,61 @@ def find_http_registration(node):
         state     = " ".join(parts[4:])  # State may contain multiple words
 
         if user == node:
-            return host, perceived, state
+            results.append((host, perceived, state))
 
-    return None, None, None
+    return results
 
-def check_http_registration(node):
-    """ validate HTTP registration status """
-    host, myip, state = find_http_registration(node)
+def check_http_registration(node, public_ips=None):
+    """
+    validate HTTP registration status, one row per address family with
+    app_rpt's register_dual_stack. Returns (ok, errors, warnings): ok is
+    False when no registration succeeded (the caller counts that as one
+    error and stops); errors and warnings count failed rows beside a
+    successful one.
+    """
+    registrations = find_http_registrations(node)
 
-    if host is None:
+    if not registrations:
         report("node.registration_state", "error",
                f"There is no apparent HTTP registration attempt for node {node}",
-               {"type": "HTTP", "state": None})
-        return False
+               {"type": "HTTP", "state": None, "family": None})
+        return False, 0, 0
 
-    if not state == "Registered":
-        report("node.registration_state", "error",
-               f"HTTP registration state is {state}",
-               {"type": "HTTP", "state": state})
-        return False
+    any_registered = any(state == "Registered" for _, _, state in registrations)
+    public_ipv6 = (public_ips or {}).get("ipv6")
+    n_errors = 0
+    n_warnings = 0
 
-    report("node.registration_state", "ok",
-           f"HTTP registration state is {state}",
-           {"type": "HTTP", "state": state})
-    report("node.perceived_address", "ok",
-           f"Perceived HTTP IP:PORT for this node is: {myip}",
-           {"address": myip})
+    for host, myip, state in registrations:
+        address = host_part(host) or host
+        family = ip_version(address)
+        over = family_label(family)
+        data = {"type": "HTTP", "state": state, "family": family}
 
-    reghost_name = reverse_dns(host.split(":")[0])
-    host = host.split(":")[0]
-    report("node.registrar", "ok",
-           f"Registered to {reghost_name} - {host}",
-           {"name": reghost_name, "ip": host})
-    return True
+        if state != "Registered":
+            if any_registered and family == 6 and public_ipv6 is None:
+                report("node.registration_state", "warning",
+                       f"HTTP registration state{over} is {state}; this server has no IPv6 connectivity "
+                       "(set register_dual_stack = no in rpt_http_registrations.conf if it should not use IPv6)",
+                       data)
+                n_warnings += 1
+            else:
+                report("node.registration_state", "error",
+                       f"HTTP registration state{over} is {state}", data)
+                if any_registered:
+                    n_errors += 1
+            continue
+
+        report("node.registration_state", "ok",
+               f"HTTP registration state{over} is {state}", data)
+        report("node.perceived_address", "ok",
+               f"Perceived HTTP IP:PORT{over} for this node is: {myip}",
+               {"address": myip, "family": family})
+        reghost_name = reverse_dns(address)
+        report("node.registrar", "ok", registrar_message(reghost_name, address, family),
+               {"name": reghost_name, "ip": address, "family": family})
+
+    return any_registered, n_errors, n_warnings
 
 def get_iax_bindport(filename="/etc/asterisk/iax.conf"):
     """
@@ -652,7 +706,7 @@ def check_node_status(node):
                f"Registered UDP port does not match bindport in iax.conf: {stats_udpport} != {bind_udpport}",
                udp_data)
         print_info("Mismatched IAX information might be okay if your router has been configured to")
-        print_info("perform the external->internal port forwarding.  The \"Nodeping\" status, below,")
+        print_info("perform the external->internal port forwarding.  The inbound reachability test, below,")
         print_info("can be used to confirm inbound connectivity.")
         n_errors += 1
 
@@ -700,53 +754,279 @@ def check_node_status(node):
 
     return n_errors, n_warnings
 
-def get_node_ping(node):
+NODE_DNS_DOMAIN = "nodes.allstarlink.org"
+
+def dig(rtype, name):
     """
-    Fetch JSON from an HTTP API endpoint.
-    Returns the parse JSON (dict/list) or None on failure.
+    Look up one record type with dig (from bind9-dnsutils).
+    Returns the answer lines ([] when there are none) or None if the
+    lookup itself failed.
     """
     try:
-        url = f"https://nodeping.allstarlink.org?node={node}"
-        response = requests.get(url, timeout=5)
-        response.raise_for_status()  # raises for 4xx/5xx
-        return response.json()
-    except (requests.RequestException, ValueError):
+        out = subprocess.run(["dig", "+short", "+time=2", "+tries=2", rtype, name],
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
         return None
+    lines = [l.strip() for l in out.stdout.splitlines() if l.strip()]
+    if out.returncode != 0 or any(l.startswith(";") for l in lines):
+        return None
+    return lines
 
-def check_node_reachability(node):
-    """ checks inbound node reachability """
-    node_check = get_node_ping(node)
-    fid = "node.inbound_reachability"
-    if node_check is None:
-        report(fid, "warning", "Nodeping is not responding - rate-limited or it's down",
-               {"status": "nodeping_unavailable", "rtt_ms": None})
-        return 0,1
+def _dns_addresses(rtype, target, version):
+    """ the addresses of one family for target; None if the lookup failed """
+    lines = dig(rtype, target)
+    if lines is None:
+        return None
+    # skip CNAME lines and anything else that is not an address
+    return [l for l in lines if ip_version(l) == version]
 
-    # Decide on the "status" field only. The "rc" codes are nodeping
-    # internals: rc -9 is a POKE timeout (typically broken port forwarding),
-    # which nodeping reports as "unreachable", not "unregistered".
-    status = node_check.get('ipv4', {}).get('status')
-    if status == "unregistered":
-        report(fid, "warning", "Node is not perceived as registered; not tested",
-               {"status": "not_registered", "rtt_ms": None})
-        return 0,1
+def get_node_dns(node):
+    """
+    Look up the node's DNS registration the way other nodes do: SRV
+    _iax._udp.NODE.nodes.allstarlink.org, then A and AAAA on its target.
+    Returns a dict with status found, not_found or failed, and target,
+    port, ipv4 and ipv6 (address lists; None if that lookup failed).
+    """
+    result = {"status": "failed", "target": None, "port": None, "ipv4": None, "ipv6": None}
+    lines = dig("SRV", f"_iax._udp.{node}.{NODE_DNS_DOMAIN}")
+    if lines is None:
+        return result
+
+    records = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 4:
+            continue
+        try:
+            records.append((int(parts[0]), -int(parts[1]), int(parts[2]), parts[3].rstrip(".")))
+        except ValueError:
+            continue
+    if not records:
+        result["status"] = "not_found"
+        return result
+
+    # lowest priority, then highest weight
+    _, _, port, target = sorted(records)[0]
+    result.update(status="found", target=target, port=port,
+                  ipv4=_dns_addresses("A", target, 4),
+                  ipv6=_dns_addresses("AAAA", target, 6))
+    return result
+
+def _same_ip(a, b):
+    try:
+        return ipaddress.ip_address(a) == ipaddress.ip_address(b)
+    except ValueError:
+        return False
+
+def _check_dns_family(node, label, rtype, published, public_ip):
+    """
+    Compare the A or AAAA records published for the node with this
+    server's public address of the same family. Returns (errors, warnings).
+    """
+    fid = f"node.dns_{label.lower()}"
+    data = {"published": published, "public_ip": public_ip}
+
+    if published is None:
+        report(fid, "warning", f"DNS lookup of the {label} ({rtype}) address for node {node} failed", data)
+        return 0, 1
+
+    if not published:
+        if public_ip is None:
+            report(fid, "info", f"No {label} ({rtype}) address is published for node {node}, and this server has no {label}", data)
+            return 0, 0
+        if label == "IPv6":
+            report(fid, "info",
+                   f"No IPv6 (AAAA) address is published for node {node}; it is registered over IPv4 only", data)
+            return 0, 0
+        report(fid, "warning",
+               f"No IPv4 (A) address is published for node {node} although this server's public IPv4 is {public_ip}; IPv4-only nodes cannot connect",
+               data)
+        return 0, 1
+
+    shown = ", ".join(published)
+    if public_ip is None:
+        report(fid, "warning",
+               f"DNS publishes {label} {shown} for node {node}, but this server's public {label} is unknown or missing",
+               data)
+        return 0, 1
+
+    if any(_same_ip(public_ip, ip) for ip in published):
+        report(fid, "ok",
+               f"DNS {label} address for node {node} matches this server's public {label} ({public_ip})", data)
+        return 0, 0
+
+    why = ("a proxy or tunnel, a temporary (privacy) address, or a change not registered yet"
+           if label == "IPv6" else "a proxy or tunnel, or a change not registered yet")
+    report(fid, "warning",
+           f"DNS publishes {label} {shown} for node {node}, but this server's public {label} is {public_ip}: {why}",
+           data)
+    return 0, 1
+
+def check_node_addresses(node, public_ips):
+    """ compare the node's DNS registration with this server's public addresses """
+    dns = get_node_dns(node)
+    fid = "node.dns_registration"
+    data = {"target": dns["target"], "port": dns["port"]}
+
+    if dns["status"] == "failed":
+        report(fid, "warning", f"DNS lookup of node {node} failed; addresses not checked", data)
+        return 0, 1
+    if dns["status"] == "not_found":
+        report(fid, "warning",
+               f"AllStarLink DNS has no registration (SRV record) for node {node}; addresses not checked", data)
+        return 0, 1
+
+    report(fid, "ok", f"AllStarLink DNS publishes node {node} at {dns['target']} port {dns['port']}", data)
+    e4, w4 = _check_dns_family(node, "IPv4", "A", dns["ipv4"], public_ips.get("ipv4"))
+    e6, w6 = _check_dns_family(node, "IPv6", "AAAA", dns["ipv6"], public_ips.get("ipv6"))
+    return e4 + e6, w4 + w6
+
+NODEPROBE_URL = "https://nodeprobe.allstarlink.org/v1/nodes/{node}"
+# nodeprobe answers within 5s at worst (2x1s DNS + 3x1s POKE)
+NODEPROBE_TIMEOUT = 8
+
+def get_node_probe(node):
+    """
+    Ask nodeprobe to test inbound reachability of a node.
+    Returns (result, problem, retry_after): result is the parsed check
+    (a dict) or None; problem is None or the reason no result came back
+    (rate_limited, dns_unavailable, bad_node or no_response).
+    """
+    try:
+        response = requests.get(NODEPROBE_URL.format(node=node), timeout=NODEPROBE_TIMEOUT)
+    except requests.RequestException:
+        return None, "no_response", None
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+
+    if response.status_code == 200:
+        if isinstance(body, dict):
+            return body, None, None
+        return None, "no_response", None
+
+    error = body.get("error") if isinstance(body, dict) else None
+    error = error if isinstance(error, dict) else {}
+    code = error.get("code")
+    if code not in ("rate_limited", "dns_unavailable", "bad_node"):
+        code = "no_response"
+    retry_after = error.get("retry_after")
+    if not isinstance(retry_after, int):
+        try:
+            retry_after = int(response.headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            retry_after = None
+    return None, code, retry_after
+
+# what each nodeprobe failure reason means, and what to do about it
+_PROBE_REASONS = {
+    "timeout": ("no reply",
+        "Check that the router forwards UDP port {port} to this server and that no firewall blocks it."),
+    "refused": ("the address answered that nothing is listening",
+        "UDP port {port} reaches a host, but nothing listens on it: check the port forwarding target and that Asterisk is running."),
+    "no_route": ("host or network unreachable",
+        "The address cannot be reached: check the node's internet connection."),
+    "bad_reply": ("an unexpected reply",
+        "Something other than this node's Asterisk answered on UDP port {port}."),
+}
+
+def _family_data(status, family, dns):
+    return {
+        "status": status,
+        "address": family.get("address"),
+        "port": dns.get("port"),
+        "rtt_ms": family.get("rtt_ms") if status == "ok" else None,
+        "reason": family.get("reason"),
+        "retry_after": None
+    }
+
+def _report_family(fid, label, family, dns, other_has_address):
+    """ report one address family of a completed nodeprobe check """
+    status = family.get("status")
+    address = family.get("address")
+    port = dns.get("port") or 4569
+    reason = family.get("reason")
+
+    if status == "reachable":
+        data = _family_data("ok", family, dns)
+        report(fid, "ok",
+               f"Incoming connections to IAX from other nodes is successful over {label} ({address})", data)
+        if data["rtt_ms"] is not None:
+            print_info(f"IAX ping test has a roundtrip time of {data['rtt_ms']}ms over {label}")
+        return 0, 0
 
     if status == "unreachable":
+        why, advice = _PROBE_REASONS.get(reason, ("no usable reply",
+            "Check the port forwarding and firewall for UDP port {port}."))
         report(fid, "error",
-               "Incoming connections to IAX from other nodes failed; client IP or firewall issue",
-               {"status": "unreachable", "rtt_ms": None})
-        return 1,0
+               f"Incoming connections to IAX from other nodes failed over {label} to {address}: {why}",
+               _family_data("unreachable", family, dns))
+        print_info(advice.format(port=port))
+        print_info(f"{address} is the address AllStarLink publishes for this node; it may belong to a proxy or tunnel")
+        return 1, 0
 
-    if status == "ok":
-        pingms = node_check['ipv4']['pingms']
-        report(fid, "ok", f"Incoming connections to IAX from other nodes is successful",
-               {"status": "ok", "rtt_ms": pingms})
-        print_info(f"IAX ping test has a roundtrip time of {pingms}ms")
-        return 0,0
+    if status == "no_address":
+        if other_has_address:
+            report(fid, "info", f"No {label} address is published for this node; {label} not tested",
+                   _family_data("no_address", family, dns))
+            return 0, 0
+        report(fid, "warning", f"No {label} address is published for this node; {label} not tested",
+               _family_data("no_address", family, dns))
+        return 0, 1
 
-    report(fid, "warning", "Nodeping is returning something I don't understand",
-           {"status": "unknown", "rtt_ms": None})
-    return 0,1
+    if status in ("not_tested", "error"):
+        detail = f" ({reason})" if reason else ""
+        report(fid, "warning",
+               f"The inbound test service could not test {label}{detail}; this is not a problem with the node",
+               _family_data("not_tested", family, dns))
+        return 0, 1
+
+    report(fid, "warning", f"Nodeprobe is returning something I don't understand for {label}",
+           _family_data("unknown", family, dns))
+    return 0, 1
+
+def check_node_reachability(node):
+    """ checks inbound node reachability over IPv4 and IPv6 """
+    fid = "node.inbound_reachability"
+    fid6 = "node.inbound_reachability_ipv6"
+    node_check, problem, retry_after = get_node_probe(node)
+
+    if node_check is None:
+        data = {"status": "nodeping_unavailable", "address": None, "port": None,
+                "rtt_ms": None, "reason": problem, "retry_after": retry_after}
+        if problem == "rate_limited":
+            if retry_after is None:
+                wait = "a minute"
+            else:
+                wait = f"{retry_after} second{'' if retry_after == 1 else 's'}"
+            report(fid, "warning",
+                   f"Nodeprobe is rate-limiting this address; try again in {wait}", data)
+        else:
+            report(fid, "warning",
+                   "Nodeprobe is not responding - it is busy or down; not tested", data)
+        return 0, 1
+
+    dns = node_check.get("dns")
+    dns = dns if isinstance(dns, dict) else {}
+    if dns.get("status") == "not_found":
+        report(fid, "warning", "Node is not perceived as registered; not tested",
+               {"status": "not_registered", "address": None, "port": None,
+                "rtt_ms": None, "reason": None, "retry_after": None})
+        return 0, 1
+
+    ipv4 = node_check.get("ipv4")
+    ipv6 = node_check.get("ipv6")
+    if dns.get("status") != "found" or not isinstance(ipv4, dict) or not isinstance(ipv6, dict):
+        report(fid, "warning", "Nodeprobe is returning something I don't understand",
+               {"status": "unknown", "address": None, "port": None,
+                "rtt_ms": None, "reason": None, "retry_after": None})
+        return 0, 1
+
+    e4, w4 = _report_family(fid, "IPv4", ipv4, dns, ipv6.get("status") != "no_address")
+    e6, w6 = _report_family(fid6, "IPv6", ipv6, dns, ipv4.get("status") != "no_address")
+    return e4 + e6, w4 + w6
 
 def get_remote_ip_http(url):
     """
@@ -760,7 +1040,11 @@ def get_remote_ip_http(url):
     except (requests.RequestException, ValueError) as e:
         return None
 
-def udp_ping(url: str, message: str = "ping", timeout: float = 3.0) -> str:
+def _udp_reply_ip(text):
+    """ the address from a conntest reply: "1.2.3.4:port" or "[2001:db8::1]:port" """
+    return host_part(text.strip())
+
+def udp_ping(url: str, message: str = "ping", timeout: float = 3.0, family: int = 4) -> str:
     """
     Send a UDP packet to the host/port in the given udp:// URL
     and return the text response.
@@ -773,20 +1057,19 @@ def udp_ping(url: str, message: str = "ping", timeout: float = 3.0) -> str:
         The text to send (default: "ping")
     timeout : float
         Seconds to wait for a response
+    family : int
+        4 or 6: the IP version to resolve and send over
 
     Returns
     -------
     str
-        The decoded text returned by the server.
+        The address the server saw, or None if there is no answer,
+        no address of that family or no route to it.
 
     Raises
     ------
     ValueError
         If the URL is invalid or missing host/port.
-    TimeoutError
-        If no response is received within the timeout.
-    OSError
-        For underlying socket errors.
     """
     parsed = urlparse(url)
 
@@ -799,75 +1082,87 @@ def udp_ping(url: str, message: str = "ping", timeout: float = 3.0) -> str:
     if not host or not port:
         raise ValueError(f"URL must include host and port, got: {url}")
 
-    # Resolve IPv4 only
+    # Resolve the requested family only
     try:
         infos = socket.getaddrinfo(
             host,
             port,
-            family=socket.AF_INET,
+            family=socket.AF_INET6 if family == 6 else socket.AF_INET,
             type=socket.SOCK_DGRAM
         )
     except socket.gaierror:
         return None
 
-    # Use the first IPv4 result
-    family, socktype, proto, canonname, sockaddr = infos[0]
+    # Use the first result
+    af, socktype, proto, canonname, sockaddr = infos[0]
 
-    sock = socket.socket(family, socktype, proto)
+    try:
+        sock = socket.socket(af, socktype, proto)
+    except OSError:
+        return None
     sock.settimeout(timeout)
 
     try:
         sock.sendto(message.encode("utf-8"), sockaddr)
         data, _ = sock.recvfrom(2048)
-        ip = data.decode("utf-8", errors="replace")
-        return ip.split(":")[0]
-    except socket.timeout:
+        return _udp_reply_ip(data.decode("utf-8", errors="replace"))
+    except OSError:
+        # socket.timeout, or no route (common with no IPv6 connectivity)
         return None
     finally:
         sock.close()
 
 
 def check_remote_ip_perception():
-    """ checks remote targets for perceived IPs """
+    """
+    checks remote targets for perceived IPs; returns this server's public
+    addresses as {"ipv4": ip or None, "ipv6": ip or None}, None where the
+    probes did not agree on one
+    """
+    # (target, IP version); the -v6 hosts publish only AAAA records
     remote_http_checks = [
-        "https://conntest-east1.allstarlink.org/ip" ,
-        "https://conntest-west1.allstarlink.org/ip" ,
-        "https://conntest-west2.allstarlink.org/ip"
+        ("https://conntest-east1.allstarlink.org/ip", 4),
+        ("https://conntest-west1.allstarlink.org/ip", 4),
+        ("https://conntest-west2.allstarlink.org/ip", 4),
+        ("https://conntest-east1-v6.allstarlink.org/ip", 6),
+        ("https://conntest-west2-v6.allstarlink.org/ip", 6),
     ]
 
     remote_udp_checks = [
-        "udp://conntest-east1.allstarlink.org:4570" ,
-        "udp://conntest-west1.allstarlink.org:4569" ,
-        "udp://conntest-west2.allstarlink.org:4569"
+        ("udp://conntest-east1.allstarlink.org:4570", 4),
+        ("udp://conntest-west1.allstarlink.org:4569", 4),
+        ("udp://conntest-west2.allstarlink.org:4569", 4),
+        ("udp://conntest-east1-v6.allstarlink.org:4570", 6),
+        ("udp://conntest-west2-v6.allstarlink.org:4569", 6),
     ]
 
-    probed_ips_http = []
-    probed_ips_iax = []
+    results = []
+    for url, family in remote_http_checks:
+        results.append(("http", "url", url, family, get_remote_ip_http(url)))
+    for host, family in remote_udp_checks:
+        results.append(("iax", "host", host, family, udp_ping(host, family=family)))
 
-    consensus_ip = None
+    # With no IPv6 connectivity at all, every IPv6 probe fails: say so
+    # once instead of warning about each one
+    has_ipv6 = any(ip is not None for _, _, _, family, ip in results if family == 6)
 
-    for url in remote_http_checks:
-        ip = get_remote_ip_http(url)
-        if not ip is None:
-            report("public_ip.http_probe", "info", f"IP from {url} reports: {ip}",
-                   {"url": url, "ip": ip})
-            probed_ips_http.append(ip)
+    probed_ips_http = set()
+    probed_ips_iax = set()
+    probed_ips_v6 = set()
+    for kind, key, target, family, ip in results:
+        if family == 6 and not has_ipv6:
+            continue
+        data = {key: target, "ip": ip, "family": family}
+        if ip is not None:
+            report(f"public_ip.{kind}_probe", "info", f"IP from {target} reports: {ip}", data)
+            if family == 6:
+                probed_ips_v6.add(ip)
+            elif kind == "http":
+                probed_ips_http.add(ip)
+            else:
+                probed_ips_iax.add(ip)
         else:
-            report("public_ip.http_probe", "warning", f"IP test to {url} failed",
-                   {"url": url, "ip": None})
-
-    for host in remote_udp_checks:
-        ip = udp_ping(host)
-        if not ip is None:
-            report("public_ip.iax_probe", "info", f"IP from {host} reports: {ip}",
-                   {"host": host, "ip": ip})
-            probed_ips_iax.append(ip)
-        else:
-            report("public_ip.iax_probe", "warning", f"IP test to {host} failed",
-                   {"host": host, "ip": None})
-
-    probed_ips_http = set(probed_ips_http)
-    probed_ips_iax = set(probed_ips_iax)
+            report(f"public_ip.{kind}_probe", "warning", f"IP test to {target} failed", data)
 
     http_data = {"ips": sorted(probed_ips_http)}
     if len(probed_ips_http) == 1:
@@ -885,8 +1180,8 @@ def check_remote_ip_perception():
         report("public_ip.iax_consensus", "error",
                "IAX IP probes DO NOT have consensus on the same perceived IP! CGNAT?", iax_data)
 
-    # Each protocol agrees with itself; compare the two (#198). The UDP
-    # probes are IPv4 only, so an IPv6 HTTP address says nothing about NAT.
+    # Each protocol agrees with itself; compare the two (#198). Only
+    # IPv4 addresses say anything about NAT.
     if len(probed_ips_http) == 1 and len(probed_ips_iax) == 1:
         http_ip = next(iter(probed_ips_http))
         iax_ip = next(iter(probed_ips_iax))
@@ -902,6 +1197,27 @@ def check_remote_ip_perception():
         else:
             report("public_ip.http_iax_match", "ok",
                    f"HTTP and IAX probes perceive the same IP ({http_ip})", data)
+
+    v6_data = {"ips": sorted(probed_ips_v6)}
+    if not has_ipv6:
+        report("public_ip.ipv6_consensus", "info",
+               "No IPv6 connectivity to the AllStarLink test servers; IPv6 not tested", v6_data)
+    elif len(probed_ips_v6) == 1:
+        report("public_ip.ipv6_consensus", "ok",
+               f"IPv6 HTTP and IAX probes perceive the same IP ({next(iter(probed_ips_v6))})", v6_data)
+    else:
+        report("public_ip.ipv6_consensus", "warning",
+               "IPv6 probes perceive different IPs; temporary (privacy) IPv6 addresses can cause this",
+               v6_data)
+
+    # the IAX (UDP) probes see what other nodes see; fall back to HTTP
+    public_ipv4 = None
+    for ips in (probed_ips_iax, probed_ips_http):
+        if len(ips) == 1 and ip_version(next(iter(ips))) == 4:
+            public_ipv4 = next(iter(ips))
+            break
+    public_ipv6 = next(iter(probed_ips_v6)) if len(probed_ips_v6) == 1 else None
+    return {"ipv4": public_ipv4, "ipv6": public_ipv6}
 
 
 
@@ -974,7 +1290,7 @@ def main(only_node=None):
         return _report.exit_status()
 
     _report.begin_section("public_ip")
-    check_remote_ip_perception()
+    public_ips = check_remote_ip_perception()
 
     for node, password, reghost, regtype in registrations:
         if only_node is not None and node != only_node:
@@ -998,18 +1314,23 @@ def main(only_node=None):
         report("node.registration_type", "ok", f"Node registration type is {regtype}",
                {"type": regtype})
 
-        regup = is_register_allstarlink_up()
+        # check the node's own registration server; never fetch a
+        # malformed reghost (reported above), use the default instead
+        reghost_checked = reghost if _reghost_re.match(reghost) else "register.allstarlink.org"
+        regup = is_register_allstarlink_up(reghost_checked)
         if regup is True:
             report("node.regserver_reachable", "ok",
-                   "register.allstarlink.org is reachable (via HTTP)")
+                   f"{reghost_checked} is reachable (via HTTP)", {"host": reghost_checked})
         else:
             report("node.regserver_reachable", "error",
-                   "register.allstarlink.org is unreachable (via HTTP)")
+                   f"{reghost_checked} is unreachable (via HTTP)", {"host": reghost_checked})
 
         if regtype == "IAX":
             r = check_iax_registration(node)
         if regtype == "HTTP":
-            r= check_http_registration(node)
+            r, e, w = check_http_registration(node, public_ips)
+            total_errors += e
+            total_warnings += w
         if r is False:
             total_errors += 1
             report("node.checks_stopped", "info",
@@ -1019,6 +1340,12 @@ def main(only_node=None):
 
         if r is True:
             e, r = check_node_status(node)
+            if e > 0:
+                total_errors += e
+            if r > 0:
+                total_warnings += r
+
+            e, r = check_node_addresses(node, public_ips)
             if e > 0:
                 total_errors += e
             if r > 0:

@@ -13,8 +13,12 @@ asl-node-auth-check - Check for Asterisk/app\_rpt registration issues
 
 The check reads the node and registration configuration, asks several
 AllStarLink servers which public IP address they see, and then checks the
-registration, statistics and inbound reachability of each node. It must
-run as root or as the asterisk user.
+registration, statistics and inbound reachability of each node. Inbound
+reachability is tested by nodeprobe.allstarlink.org on every IPv4 and IPv6
+address AllStarLink publishes for the node; a published address that other
+nodes cannot reach is an error. The IPv4 and IPv6 addresses AllStarLink DNS publishes for each node
+(SRV _iax._udp.*N*.nodes.allstarlink.org, then its A and AAAA records)
+are compared with the public addresses the test servers see. It must run as root or as the asterisk user.
 
 # OPTIONS
 **-h**, **-\-help**

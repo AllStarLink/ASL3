@@ -197,6 +197,12 @@ class TestUdpPing(unittest.TestCase):
             self.assertEqual(result, "44.15.4.13")
 
 
+# results of the two IPv6 probes on a host with no IPv6 connectivity
+NO_V6 = [None, None]
+V4 = "203.0.113.5"
+V6 = "2001:db8::5"
+
+
 class TestCheckRemoteIpPerception(unittest.TestCase):
     """Tests for check_remote_ip_perception() function."""
 
@@ -209,9 +215,9 @@ class TestCheckRemoteIpPerception(unittest.TestCase):
              patch.object(_mod, 'print_error') as mock_err:
             
             # All HTTP probes return same IP
-            mock_http.side_effect = ["44.15.4.13", "44.15.4.13", "44.15.4.13"]
+            mock_http.side_effect = ["44.15.4.13", "44.15.4.13", "44.15.4.13"] + NO_V6
             # All UDP probes return same IP
-            mock_udp.side_effect = ["44.15.4.13", "44.15.4.13", "44.15.4.13"]
+            mock_udp.side_effect = ["44.15.4.13", "44.15.4.13", "44.15.4.13"] + NO_V6
             
             check_remote_ip_perception()
             
@@ -229,9 +235,9 @@ class TestCheckRemoteIpPerception(unittest.TestCase):
              patch.object(_mod, 'print_info'):
             
             # Different IPs from HTTP probes
-            mock_http.side_effect = ["44.15.4.13", "44.15.4.14", "44.15.4.15"]
+            mock_http.side_effect = ["44.15.4.13", "44.15.4.14", "44.15.4.15"] + NO_V6
             # All UDP probes return same IP
-            mock_udp.side_effect = ["44.15.4.13", "44.15.4.13", "44.15.4.13"]
+            mock_udp.side_effect = ["44.15.4.13", "44.15.4.13", "44.15.4.13"] + NO_V6
             
             check_remote_ip_perception()
             
@@ -248,9 +254,9 @@ class TestCheckRemoteIpPerception(unittest.TestCase):
              patch.object(_mod, 'print_info'):
             
             # All HTTP probes return same IP
-            mock_http.side_effect = ["44.15.4.13", "44.15.4.13", "44.15.4.13"]
+            mock_http.side_effect = ["44.15.4.13", "44.15.4.13", "44.15.4.13"] + NO_V6
             # Different IPs from IAX probes
-            mock_udp.side_effect = ["44.15.4.13", "44.15.4.14", "44.15.4.15"]
+            mock_udp.side_effect = ["44.15.4.13", "44.15.4.14", "44.15.4.15"] + NO_V6
             
             check_remote_ip_perception()
             
@@ -267,8 +273,8 @@ class TestCheckRemoteIpPerception(unittest.TestCase):
              patch.object(_mod, 'print_info'):
             
             # Some probes fail, some succeed
-            mock_http.side_effect = ["44.15.4.13", None, "44.15.4.13"]
-            mock_udp.side_effect = [None, "44.15.4.13", "44.15.4.13"]
+            mock_http.side_effect = ["44.15.4.13", None, "44.15.4.13"] + NO_V6
+            mock_udp.side_effect = [None, "44.15.4.13", "44.15.4.13"] + NO_V6
             
             check_remote_ip_perception()
             
@@ -277,14 +283,139 @@ class TestCheckRemoteIpPerception(unittest.TestCase):
             self.assertTrue(any("consensus" in msg for msg in ok_calls))
 
 
+class TestUdpReplyAddress(unittest.TestCase):
+    """udp_ping() over IPv6 and the reply formats."""
+
+    def _ping(self, reply, family=4, sockaddr=('192.0.2.1', 4569)):
+        with patch.object(_mod.socket, 'getaddrinfo') as mock_gai, \
+             patch.object(_mod.socket, 'socket') as mock_socket_class:
+            af = socket.AF_INET6 if family == 6 else socket.AF_INET
+            mock_gai.return_value = [(af, socket.SOCK_DGRAM, 0, '', sockaddr)]
+            mock_sock = MagicMock()
+            mock_sock.recvfrom.return_value = (reply, sockaddr)
+            mock_socket_class.return_value = mock_sock
+            result = udp_ping("udp://example.com:4569", family=family)
+        return result, mock_gai, mock_sock
+
+    def test_ipv6_bracketed_reply(self):
+        result, mock_gai, _ = self._ping(b"[2602:fed2:7305:a::d2e4]:50119", 6,
+                                         ('2001:db8::1', 4569, 0, 0))
+        self.assertEqual(result, "2602:fed2:7305:a::d2e4")
+        self.assertEqual(mock_gai.call_args.kwargs["family"], socket.AF_INET6)
+
+    def test_ipv4_is_default_family(self):
+        _, mock_gai, _ = self._ping(b"44.15.4.13:4569")
+        self.assertEqual(mock_gai.call_args.kwargs["family"], socket.AF_INET)
+
+    def test_bare_ipv6_reply(self):
+        result, _, _ = self._ping(b"2001:db8::7", 6, ('2001:db8::1', 4569, 0, 0))
+        self.assertEqual(result, "2001:db8::7")
+
+    def test_unterminated_bracket(self):
+        result, _, _ = self._ping(b"[2001:db8::7", 6, ('2001:db8::1', 4569, 0, 0))
+        self.assertIsNone(result)
+
+    def test_network_unreachable_returns_none(self):
+        """No IPv6 route raises OSError on sendto; that is a failed probe, not a crash."""
+        with patch.object(_mod.socket, 'getaddrinfo') as mock_gai, \
+             patch.object(_mod.socket, 'socket') as mock_socket_class:
+            mock_gai.return_value = [(socket.AF_INET6, socket.SOCK_DGRAM, 0, '', ('2001:db8::1', 4569, 0, 0))]
+            mock_sock = MagicMock()
+            mock_sock.sendto.side_effect = OSError(101, "Network is unreachable")
+            mock_socket_class.return_value = mock_sock
+            self.assertIsNone(udp_ping("udp://example.com:4569", family=6))
+            mock_sock.close.assert_called_once()
+
+    def test_socket_creation_failure_returns_none(self):
+        """A kernel without IPv6 cannot create the socket."""
+        with patch.object(_mod.socket, 'getaddrinfo') as mock_gai, \
+             patch.object(_mod.socket, 'socket', side_effect=OSError(97, "Address family not supported")):
+            mock_gai.return_value = [(socket.AF_INET6, socket.SOCK_DGRAM, 0, '', ('2001:db8::1', 4569, 0, 0))]
+            self.assertIsNone(udp_ping("udp://example.com:4569", family=6))
+
+
+class TestIPv6Perception(unittest.TestCase):
+    """The -v6 conntest hosts: probes, and IPv6 consensus."""
+
+    def _run(self, http_ips, udp_ips):
+        _mod._report = _mod.Report()
+        _mod._report.begin_section("public_ip")
+        with patch.object(_mod, 'get_remote_ip_http', side_effect=http_ips) as mock_http, \
+             patch.object(_mod, 'udp_ping', side_effect=udp_ips) as mock_udp, \
+             patch.object(_mod, 'print_element_msg'):
+            check_remote_ip_perception()
+        self.mock_http, self.mock_udp = mock_http, mock_udp
+        return _mod._report.section["findings"]
+
+    @staticmethod
+    def by_id(findings, fid):
+        return [f for f in findings if f["id"] == fid]
+
+    def test_probes_v6_hosts_with_their_family(self):
+        self._run([V4] * 3 + [V6] * 2, [V4] * 3 + [V6] * 2)
+        urls = [c.args[0] for c in self.mock_http.call_args_list]
+        self.assertEqual(urls[3:], ["https://conntest-east1-v6.allstarlink.org/ip",
+                                    "https://conntest-west2-v6.allstarlink.org/ip"])
+        udp = [(c.args[0], c.kwargs["family"]) for c in self.mock_udp.call_args_list]
+        self.assertEqual(udp, [
+            ("udp://conntest-east1.allstarlink.org:4570", 4),
+            ("udp://conntest-west1.allstarlink.org:4569", 4),
+            ("udp://conntest-west2.allstarlink.org:4569", 4),
+            ("udp://conntest-east1-v6.allstarlink.org:4570", 6),
+            ("udp://conntest-west2-v6.allstarlink.org:4569", 6),
+        ])
+
+    def test_dual_stack_all_ok(self):
+        findings = self._run([V4] * 3 + [V6] * 2, [V4] * 3 + [V6] * 2)
+        self.assertEqual(self.by_id(findings, "public_ip.http_consensus")[0]["data"], {"ips": [V4]})
+        self.assertEqual(self.by_id(findings, "public_ip.iax_consensus")[0]["level"], "ok")
+        self.assertEqual(self.by_id(findings, "public_ip.http_iax_match")[0]["level"], "ok")
+        v6 = self.by_id(findings, "public_ip.ipv6_consensus")
+        self.assertEqual([f["level"] for f in v6], ["ok"])
+        self.assertEqual(v6[0]["data"], {"ips": [V6]})
+        probes = self.by_id(findings, "public_ip.http_probe") + self.by_id(findings, "public_ip.iax_probe")
+        self.assertEqual(sorted(p["data"]["family"] for p in probes), [4] * 6 + [6] * 4)
+        self.assertNotIn("warning", [f["level"] for f in findings])
+
+    def test_no_ipv6_is_one_info(self):
+        """With no IPv6 at all the IPv6 probes are not listed and nothing warns."""
+        findings = self._run([V4] * 3 + NO_V6, [V4] * 3 + NO_V6)
+        v6 = self.by_id(findings, "public_ip.ipv6_consensus")
+        self.assertEqual([f["level"] for f in v6], ["info"])
+        self.assertEqual(v6[0]["data"], {"ips": []})
+        self.assertFalse([f for f in findings if f["data"].get("family") == 6])
+        self.assertNotIn("warning", [f["level"] for f in findings])
+
+    def test_partial_ipv6_failure_warns(self):
+        findings = self._run([V4] * 3 + [V6, None], [V4] * 3 + [V6, V6])
+        failed = [f for f in findings if f["data"].get("family") == 6 and f["data"]["ip"] is None]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["level"], "warning")
+        self.assertEqual(failed[0]["data"]["url"], "https://conntest-west2-v6.allstarlink.org/ip")
+        self.assertEqual(self.by_id(findings, "public_ip.ipv6_consensus")[0]["level"], "ok")
+
+    def test_ipv6_udp_blocked_warns_per_probe(self):
+        findings = self._run([V4] * 3 + [V6] * 2, [V4] * 3 + NO_V6)
+        failed = [f for f in self.by_id(findings, "public_ip.iax_probe") if f["data"]["ip"] is None]
+        self.assertEqual([f["data"]["family"] for f in failed], [6, 6])
+
+    def test_ipv6_disagreement_is_warning_not_cgnat_error(self):
+        findings = self._run([V4] * 3 + [V6, "2001:db8::6"], [V4] * 3 + [V6] * 2)
+        v6 = self.by_id(findings, "public_ip.ipv6_consensus")[0]
+        self.assertEqual(v6["level"], "warning")
+        self.assertEqual(v6["data"], {"ips": ["2001:db8::5", "2001:db8::6"]})
+        # IPv4 consensus is unaffected by the IPv6 addresses
+        self.assertEqual(self.by_id(findings, "public_ip.http_consensus")[0]["level"], "ok")
+
+
 class TestHttpIaxComparison(unittest.TestCase):
     """HTTP and IAX perceived IPs are compared when each has consensus (#198)."""
 
     def _run(self, http_ips, iax_ips):
         _mod._report = _mod.Report()
         _mod._report.begin_section("public_ip")
-        with patch.object(_mod, 'get_remote_ip_http', side_effect=http_ips), \
-             patch.object(_mod, 'udp_ping', side_effect=iax_ips), \
+        with patch.object(_mod, 'get_remote_ip_http', side_effect=list(http_ips) + NO_V6), \
+             patch.object(_mod, 'udp_ping', side_effect=list(iax_ips) + NO_V6), \
              patch.object(_mod, 'print_ok'), \
              patch.object(_mod, 'print_info'), \
              patch.object(_mod, 'print_warning') as mock_warn, \
