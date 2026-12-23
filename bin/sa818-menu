@@ -263,9 +263,9 @@ do_sa818_update_volume() {
 do_sa818_update_filters() {
     #
     # usage: sa818 filters [-h] [--emphasis EMPHASIS] [--highpass HIGHPASS] [--lowpass LOWPASS]
-    #   --emphasis EMPHASIS  [Pr/De]-emphasis (Enable/Disable) [default: disable]
-    #   --highpass HIGHPASS  High pass filter (Enable/Disable) [default: disable]
-    #   --lowpass LOWPASS    Low pass filters (Enable/Disable) [default: disable]
+    #   --emphasis EMPHASIS  [Pr/De]-emphasis (Enable/Disable) [default: enable]
+    #   --highpass HIGHPASS  High pass filter (Enable/Disable) [default: enable]
+    #   --lowpass LOWPASS    Low pass filters (Enable/Disable) [default: enable]
     #
 
     sa818_cmd=("${sa818_cmd_base[@]}" "filters")

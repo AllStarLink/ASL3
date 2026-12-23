@@ -536,11 +536,11 @@ def command_parser():
   p_filter = subparsers.add_parser("filters", aliases=['filter'], help="Enable/Disable filters")
   p_filter.set_defaults(func="filters")
   p_filter.add_argument("--emphasis", type=enabledisable,
-                        help="[Pr/De]-emphasis (Enable/Disable) [default: disable]")
+                        help="[Pr/De]-emphasis (Enable/Disable) [default: enable]")
   p_filter.add_argument("--highpass", type=enabledisable,
-                        help="High pass filter (Enable/Disable) [default: disable]")
+                        help="High pass filter (Enable/Disable) [default: enable]")
   p_filter.add_argument("--lowpass", type=enabledisable,
-                        help="Low pass filters (Enable/Disable) [default: disable]")
+                        help="Low pass filters (Enable/Disable) [default: enable]")
 
   p_version = subparsers.add_parser("version", help="Show the firmware version of the SA818")
   p_version.set_defaults(func="version")
@@ -595,10 +595,10 @@ def main():
       raise SystemExit('Argument error') from None
     # AT+SETFILTER always sets all three filters and the current state
     # cannot be read back, so unspecified filters use the documented
-    # default (disable).
+    # default (enable).
     for key in ('emphasis', 'highpass', 'lowpass'):
       if getattr(opts, key) is None:
-        setattr(opts, key, enabledisable('disable'))
+        setattr(opts, key, enabledisable('enable'))
     radio.set_filter(opts.emphasis, opts.highpass, opts.lowpass)
   elif opts.func == 'volume':
     radio.set_volume(opts.level)
