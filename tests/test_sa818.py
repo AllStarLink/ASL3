@@ -85,6 +85,22 @@ class TestSA818(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual([port.port for port in ports], ['/dev/test'])
 
+    def test_filter_defaults(self):
+        for args, expected in (
+                ([], b'0,0,0'),
+                (['--emphasis', 'disable'], b'1,0,0'),
+                (['--highpass', 'disable'], b'0,1,0'),
+                (['--lowpass', 'disable'], b'0,0,1'),
+                (['--emphasis', 'disable', '--highpass', 'disable',
+                  '--lowpass', 'disable'], b'1,1,1')):
+            with self.subTest(args=args):
+                status, _, ports = self.run_command({
+                    DEFAULT_PORTS[0]: [b'+DMOCONNECT:0\r\n', b'+DMOSETFILTER:0\r\n']},
+                    ['filters'] + args)
+                self.assertEqual(status, 0)
+                self.assertEqual(ports[0].writes[-1],
+                                 b'AT+SETFILTER=' + expected + b'\r\n')
+
     def test_unavailable_ports(self):
         class UnavailableSerial:
             def __init__(self, **kwargs):
