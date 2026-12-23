@@ -104,9 +104,9 @@ do_settings_load() {
     CURRENT_DCS_RX=${CURRENT_DCS_RX:-"None"}
     CURRENT_DCS_TX=${CURRENT_DCS_TX:-"None"}
     CURRENT_TAIL_TONE=${CURRENT_TAIL_TONE:-"Closed"}
-    CURRENT_EMPHASIS=${CURRENT_EMPHASIS:-"Disabled"}
-    CURRENT_FILTER_HIGH_PASS=${CURRENT_FILTER_HIGH_PASS:-"Disabled"}
-    CURRENT_FILTER_LOW_PASS=${CURRENT_FILTER_LOW_PASS:-"Disabled"}
+    CURRENT_EMPHASIS=${CURRENT_EMPHASIS:-"Enabled"}
+    CURRENT_FILTER_HIGH_PASS=${CURRENT_FILTER_HIGH_PASS:-"Enabled"}
+    CURRENT_FILTER_LOW_PASS=${CURRENT_FILTER_LOW_PASS:-"Enabled"}
     CURRENT_PORT=${CURRENT_PORT:-""}
     CURRENT_SPEED=${CURRENT_SPEED:-""}
 
@@ -263,9 +263,9 @@ do_sa818_update_volume() {
 do_sa818_update_filters() {
     #
     # usage: sa818 filters [-h] [--emphasis EMPHASIS] [--highpass HIGHPASS] [--lowpass LOWPASS]
-    #   --emphasis EMPHASIS  [Pr/De]-emphasis (Enable/Disable) [default: disable]
-    #   --highpass HIGHPASS  High pass filter (Enable/Disable) [default: disable]
-    #   --lowpass LOWPASS    Low pass filters (Enable/Disable) [default: disable]
+    #   --emphasis EMPHASIS  [Pr/De]-emphasis (Enable/Disable) [default: enable]
+    #   --highpass HIGHPASS  High pass filter (Enable/Disable) [default: enable]
+    #   --lowpass LOWPASS    Low pass filters (Enable/Disable) [default: enable]
     #
 
     sa818_cmd=("${sa818_cmd_base[@]}" "filters")
@@ -1103,7 +1103,7 @@ do_main_menu() {
 	    "6" "Volume (1-8)                    : $CURRENT_VOLUME"			\
 	    "7" "Sub-audible tone                : $CURRENT_TONE"			\
 	    "${menuarr[@]}"								\
-	    "E" "Pre-Emphasis/De-emphasis        : $CURRENT_EMPHASIS"			\
+	    "E" "Flat (Off) / Normal (On)        : $CURRENT_EMPHASIS"			\
 	    "H" "High pass Filter                : $CURRENT_FILTER_HIGH_PASS"		\
 	    "L" "Low pass Filter                 : $CURRENT_FILTER_LOW_PASS"		\
 	    ""  ""									\
